@@ -1,0 +1,93 @@
+name: Spike Conversación (@guardrail)
+
+# Canal conversacional de la corrida 3: el desarrollador responde a un comentario
+# de la review mencionando @guardrail y el agente contesta EN EL MISMO HILO.
+# Triaje en 3 acciones (patrón "learnings" de la industria, ver INVESTIGACION-DX §3):
+#   responder (sostener con la evidencia, máximo una insistencia)
+#   resolver  (el dev tiene razón → reconocer y resolver el hilo)
+#   commitear_test (gesto explícito del humano → el test validado entra a la rama)
+# El comando "commitea el test" se detecta determinísticamente, sin modelo.
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+
+jobs:
+  conversar:
+    # Solo réplicas humanas en PRs que mencionan a @guardrail (anti-loop: nunca bots).
+    if: >-
+      contains(github.event.comment.body, '@guardrail') &&
+      github.event.comment.user.type != 'Bot' &&
+      (github.event_name == 'pull_request_review_comment' || github.event.issue.pull_request)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      EVENT_NAME: ${{ github.event_name }}
+      COMMENT_ID: ${{ github.event.comment.id }}
+      PR: ${{ github.event_name == 'pull_request_review_comment' && github.event.pull_request.number || github.event.issue.number }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Reunir contexto del hilo
+        run: node .github/guardrail/converse.mjs gather
+
+      - name: Comando determinista (commitea el test)
+        id: comando
+        env:
+          # vía env, nunca interpolado en el script: el cuerpo es input no confiable
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          if grep -qiE '@guardrail[, ]+commitea el test' <<< "$COMMENT_BODY"
+          then echo "accion=commitear_test" >> "$GITHUB_OUTPUT"
+          else echo "accion=triaje" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Agente conversacional — triaje de la réplica
+        if: steps.comando.outputs.accion == 'triaje'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          npm install -g @anthropic-ai/claude-code
+          cat > /tmp/cprompt.txt <<'PROMPT'
+          Eres el agente de un guardrail de revisión de PRs respondiendo a la réplica de
+          un desarrollador. Tu única autoridad es la EVIDENCIA anclada (tests/tsc/biome)
+          citada en el hilo; nunca tu opinión.
+
+          Lee /tmp/thread.json (con Read): contiene el hilo completo — el hallazgo
+          original con su evidencia, las réplicas, y "turnos_del_bot" (cuántas veces ya
+          respondiste en este hilo).
+
+          TRIAJE — elige UNA acción:
+          - "resolver": la réplica es correcta (comportamiento intencional explicado,
+            la evidencia no aplica, o señala un error tuyo). Reconócelo sin rodeos y, si
+            la aclaración es valiosa, sugiere llevarla al código (comentario o test) —
+            una explicación que solo vive en el hilo no ayuda al siguiente lector.
+          - "responder": la evidencia sigue respaldando el hallazgo. Responde citándola
+            (el test/error concreto del hilo), tono colaborativo, sobre el código nunca
+            sobre la persona. REGLA DURA: si turnos_del_bot >= 1, NO insistas más:
+            reconoce el desacuerdo, deja la decisión al humano y elige "resolver".
+          - Si la réplica es una pregunta, respóndela con lo que hay en el hilo.
+
+          Escribe (con Write) `guardrail-reply.json` EXACTO:
+          {"accion":"responder|resolver","respuesta":"texto markdown de tu respuesta"}
+          PROMPT
+          echo "" >> /tmp/cprompt.txt
+          echo "Escribe guardrail-reply.json en: $GITHUB_WORKSPACE/guardrail-reply.json" >> /tmp/cprompt.txt
+          claude -p "$(cat /tmp/cprompt.txt)" \
+            --model claude-sonnet-4-6 \
+            --allowedTools "Read,Write,Grep,Bash(cat:*)"
+
+      - name: Ejecutar acción (responder / resolver / commitear test)
+        env:
+          ACCION_CMD: ${{ steps.comando.outputs.accion }}
+        run: node .github/guardrail/converse.mjs execute
