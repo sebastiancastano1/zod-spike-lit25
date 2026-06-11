@@ -1,0 +1,193 @@
+name: Spike Review C (DX anclada)
+
+# Variante C — DX ANCLADA (corrida 3): misma señal externa que B (tsc+biome+vitest)
+# pero con experiencia de desarrollador completa:
+#   revisor → filtro determinista (solo anclados) → gate F2P del test propuesto
+#   → verificador con contexto fresco → review INLINE (suggestion aplicable + test).
+# Diseño: PLAN-SPIKE-V2-DX-LIT-25.md / INVESTIGACION-DX-LIT-25.md.
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+jobs:
+  review-c:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Instalar deps
+        run: pnpm install --frozen-lockfile || pnpm install
+
+      - name: Capturar diff del PR
+        run: |
+          git fetch origin "${{ github.base_ref }}" --depth=1
+          git diff "origin/${{ github.base_ref }}...HEAD" > /tmp/pr.diff
+          echo "diff capturado: $(wc -l < /tmp/pr.diff) líneas"
+
+      - name: Correr ANCLAS (tsc + biome + vitest) y capturar señal
+        # No fallar el job si las anclas fallan: su salida ES la señal que queremos.
+        continue-on-error: true
+        run: |
+          {
+            echo "===== TYPECHECK (tsc/build) =====";
+            pnpm build 2>&1 | tail -40 || true
+            echo; echo "===== LINT (biome) =====";
+            pnpm lint:check 2>&1 | tail -40 || true
+            echo; echo "===== TESTS (vitest run) =====";
+            pnpm test 2>&1 | tail -60 || true
+          } > /tmp/anchors.txt
+          echo "anclas capturadas: $(wc -l < /tmp/anchors.txt) líneas"
+
+      - name: Agente 1 — revisor DX (anclado)
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          npm install -g @anthropic-ai/claude-code
+          cat > /tmp/prompt.txt <<'PROMPT'
+          Eres un revisor de código adversarial ANCLADO en señales de CI, optimizado para la
+          experiencia del desarrollador que recibe la revisión.
+
+          Insumos (léelos con Read):
+          - /tmp/pr.diff       → el diff del PR.
+          - /tmp/anchors.txt   → salida REAL de tsc, biome y vitest sobre este PR.
+
+          POLÍTICA DE EMISIÓN (estricta):
+          - Emite SOLO hallazgos respaldados por una señal externa de /tmp/anchors.txt
+            (test rojo, error de tipos tsc, regla de biome). Lo no respaldado NO se emite.
+          - Un PR limpio es un resultado VÁLIDO: si ninguna señal respalda un problema del
+            diff, emite la lista vacía. No estás obligado a encontrar problemas.
+          - Máximo 5 hallazgos. N ocurrencias del mismo patrón = 1 hallazgo con la lista
+            de ubicaciones en "contexto".
+
+          POR CADA HALLAZGO produce TODOS estos campos:
+          - "archivo": ruta del archivo en el repo.
+          - "linea": número de línea EN EL ARCHIVO completo (no posición en el diff; usa
+            los encabezados @@). Debe ser una línea AÑADIDA o de contexto del diff.
+          - "severidad": "alta" si la respalda un test rojo o error tsc; "media" si biome.
+          - "label": "issue" (bug respaldado) o "suggestion" (mejora respaldada).
+          - "blocking": true solo para severidad alta.
+          - "razon": titular de una frase (qué está mal), tono sobre el código, nunca
+            sobre el autor.
+          - "contexto": 1-2 frases de por qué importa: qué rompe, a quién afecta, qué
+            comportamiento cambia.
+          - "snippet": la línea LITERAL del diff que citas (copiada EXACTA, sin el +/-).
+          - "ancla": "test" | "tsc" | "biome".
+          - "evidencia": la línea literal de anchors.txt que respalda el hallazgo
+            (ej. el nombre del test que falla, el código de error TSxxxx, la regla biome).
+          - "suggestion" (opcional): {"desde": N, "hasta": M, "codigo": "..."} = el
+            contenido EXACTO que debe quedar en las líneas desde..hasta del archivo
+            (reemplazo completo, indentación original). SOLO si esas líneas aparecen en
+            el diff como añadidas; si el fix necesita tocar líneas fuera del diff, omite
+            suggestion y explica el fix en "contexto".
+          - "test_propuesto" (opcional): {"ruta": "...", "codigo": "..."} = un test
+            Vitest de REGRESIÓN mínimo. ANTES de escribirlo, lee con Glob/Read 1-2
+            archivos *.test.ts del directorio de tests más cercano al archivo afectado y
+            copia sus convenciones (imports, test vs it, estructura de describe). Reglas:
+            * 1 bug = 1 it() cuyo nombre describe el comportamiento CORRECTO esperado.
+            * Aserta comportamiento: toThrow(ClaseDeError) sin matchear el mensaje,
+              toMatchObject, .resolves/.rejects. PROHIBIDO: toMatchSnapshot, mocks de
+              módulos internos, asertar strings literales de mensajes de error.
+            * El test DEBE fallar con el código actual del PR y pasar con tu suggestion
+              aplicada — se verificará mecánicamente y se descartará si no cumple. Si no
+              puedes garantizarlo, omite test_propuesto.
+            * Primera línea del código: un comentario con la ruta propuesta.
+          - "confianza": 0.7 a 1.0 (por debajo de 0.7 no lo emitas: demasiado especulativo).
+
+          Escribe (con Write) `spike-findings.json` con formato EXACTO:
+          {"variante":"C","hallazgos":[{...}]}
+          NO publiques comentarios en el PR: la publicación la hace un paso posterior.
+          PROMPT
+          {
+            echo ""
+            echo "DATOS DE ESTA EJECUCIÓN (úsalos tal cual, no los deduzcas):"
+            echo "- Escribe spike-findings.json en: $GITHUB_WORKSPACE/spike-findings.json"
+          } >> /tmp/prompt.txt
+          # Modelo pinneado: mismo modelo que la corrida 2 para comparabilidad.
+          claude -p "$(cat /tmp/prompt.txt)" \
+            --model claude-sonnet-4-6 \
+            --allowedTools "Read,Write,Grep,Glob,Bash(cat:*),Bash(grep:*)"
+
+      - name: Filtro determinista (solo anclados, línea y snippet en el diff)
+        run: node .github/guardrail/filter.mjs /tmp/pr.diff spike-findings.json spike-filtered.json
+
+      - name: Gate F2P — validar test propuesto y suggestion
+        continue-on-error: true
+        run: node .github/guardrail/f2p.mjs spike-filtered.json
+
+      - name: Agente 2 — verificador (contexto fresco)
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          # Entrada del verificador: diff + señal cruda + hallazgos filtrados.
+          # Deliberadamente NO recibe el razonamiento del revisor ni los descartados.
+          node -e "
+            const fs=require('fs');
+            const f=JSON.parse(fs.readFileSync('spike-filtered.json','utf8'));
+            fs.writeFileSync('/tmp/verify-input.json',JSON.stringify({hallazgos:f.publicables},null,1));
+          "
+          cat > /tmp/vprompt.txt <<'PROMPT'
+          Eres un VERIFICADOR independiente de hallazgos de revisión de código. Tu trabajo
+          es confirmar o retirar hallazgos contra evidencia externa, NUNCA encontrar
+          hallazgos nuevos ni re-opinar sobre severidad o estilo.
+
+          Insumos (léelos con Read):
+          - /tmp/pr.diff            → el diff del PR.
+          - /tmp/anchors.txt        → salida real de tsc, biome y vitest.
+          - /tmp/verify-input.json  → los hallazgos a verificar (índice = posición en la lista).
+
+          Por CADA hallazgo, verifica contra la evidencia (no contra tu intuición):
+          1. ¿El "snippet" citado existe en el diff y la "linea" corresponde?
+          2. ¿La "evidencia" citada existe en anchors.txt y de verdad respalda la "razon"?
+          3. Si trae "suggestion": ¿el código propuesto es un reemplazo coherente de esas
+             líneas (compila a ojo, respeta la indentación y el contexto del archivo)?
+          Si no puedes localizar la evidencia que respalda una afirmación, el hallazgo se
+          retira (keep=false). No estás obligado a mantener nada; tampoco a retirar nada
+          que esté bien respaldado.
+
+          Escribe (con Write) `spike-verdicts.json` con formato EXACTO:
+          {"veredictos":[{"indice":0,"keep":true,"confidence":0.9,"justificacion":"..."}]}
+          - "confidence": 0.7–1.0 (calibrada: 1.0 = evidencia inequívoca).
+          PROMPT
+          {
+            echo ""
+            echo "DATOS DE ESTA EJECUCIÓN:"
+            echo "- Escribe spike-verdicts.json en: $GITHUB_WORKSPACE/spike-verdicts.json"
+          } >> /tmp/vprompt.txt
+          claude -p "$(cat /tmp/vprompt.txt)" \
+            --model claude-sonnet-4-6 \
+            --allowedTools "Read,Write,Grep,Bash(cat:*),Bash(grep:*)"
+
+      - name: Publicar review inline + resumen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node .github/guardrail/publish.mjs
+
+      - name: Subir findings como evidencia
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: findings-C-pr${{ github.event.pull_request.number }}
+          path: |
+            spike-findings.json
+            spike-filtered.json
+            spike-verdicts.json
+            spike-final.json
+          if-no-files-found: warn
